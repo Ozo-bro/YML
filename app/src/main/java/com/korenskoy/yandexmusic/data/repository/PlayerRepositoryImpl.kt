@@ -94,6 +94,8 @@ class PlayerRepositoryImpl(
 
     /** Player fading out during a crossfade; null when no crossfade is running. */
     private var outgoingPlayer: ExoPlayer? = null
+    /** True while incoming is buffering headroom before starting the crossfade (playWhenReady is still false). */
+    private var awaitingIncoming = false
     private var crossfadeJob: Job? = null
     private var playJob: Job? = null
     private var prepareJob: Job? = null
@@ -200,6 +202,7 @@ class PlayerRepositoryImpl(
                         setVolume(activePlayer, 1f)
                     }
                     playerIdx == activePlayerIndex -> {
+                        awaitingIncoming = false
                         val failedId = _currentTrackId.value ?: player.currentMediaItem?.mediaId ?: return
                         wakeLockHelper.releaseTransitionLock()
                         _playbackErrorEvent.tryEmit(
@@ -232,14 +235,15 @@ class PlayerRepositoryImpl(
 
     private fun refreshPlaybackState() {
         val p = activePlayer
-        val wantsToPlay = p.playWhenReady &&
+        val wantsToPlay = (p.playWhenReady || awaitingIncoming) &&
             p.playerError == null &&
             p.mediaItemCount > 0 &&
             p.playbackState != Player.STATE_ENDED
         _isPlaying.value = wantsToPlay
+        val tailSounds = awaitingIncoming && outgoingPlayer?.isPlaying == true
         // Only a real STATE_BUFFERING counts as loading: a paused-but-wants-to-play limbo (focus loss) is not a
         // spinner, otherwise the indicator sticks when playback is interrupted mid-start.
-        _isBuffering.value = wantsToPlay && p.playbackState == Player.STATE_BUFFERING
+        _isBuffering.value = wantsToPlay && !tailSounds && p.playbackState == Player.STATE_BUFFERING
     }
 
     override fun getPlayer(): Player = activePlayer
@@ -352,9 +356,13 @@ class PlayerRepositoryImpl(
         if (willCrossfade) {
             wakeLockHelper.acquireTransitionLock(30_000L)
             outgoingPlayer = current
-            incoming.playWhenReady = true
+            // Hold incoming silent and paused until it is ready with enough buffer headroom,
+            // so it never stalls mid-fade or jumps suddenly to full volume.
+            awaitingIncoming = true
+            incoming.playWhenReady = false
             crossfadeJob = scope.launch { runCrossfade(current, incoming) }
         } else {
+            awaitingIncoming = false
             current.playWhenReady = false
             current.stop()
             current.clearMediaItems()
@@ -365,12 +373,41 @@ class PlayerRepositoryImpl(
     }
 
     /**
-     * Keeps [outgoing] audible until [incoming] actually renders audio, then blends them with an
-     * equal-power curve (cos² + sin² = 1) driven by wall-clock elapsed time so main-thread UI work
-     * never stretches or stutters the fade.
+     * Keeps [outgoing] audible until [incoming] is ready with enough buffer headroom, then blends them
+     * using squared trig curves (cos² + sin² = 1). Keeping combined amplitude <= 1.0 prevents
+     * head-unit DSP/equalizer limiter pumping and gives a smooth perceptual fade-in/fade-out.
      */
     private suspend fun runCrossfade(outgoing: ExoPlayer, incoming: ExoPlayer) {
         val waitStart = SystemClock.elapsedRealtime()
+        while (incoming.playbackState != Player.STATE_READY) {
+            if (incoming.playerError != null) {
+                awaitingIncoming = false
+                return // reported by the listener
+            }
+            if (SystemClock.elapsedRealtime() - waitStart > INCOMING_READY_TIMEOUT_MS) {
+                awaitingIncoming = false
+                incoming.playWhenReady = true
+                val id = incoming.currentMediaItem?.mediaId ?: return
+                Log.w(TAG, "Incoming track $id did not start in time")
+                _playbackErrorEvent.tryEmit(PlaybackFailure(id, 0L, "READY_TIMEOUT"))
+                return
+            }
+            delay(FADE_TICK_MS)
+        }
+        while (
+            outgoing.isPlaying &&
+            incoming.isLoading &&
+            incoming.totalBufferedDuration < CROSSFADE_HEADROOM_MS &&
+            SystemClock.elapsedRealtime() - waitStart < INCOMING_READY_TIMEOUT_MS
+        ) {
+            delay(FADE_TICK_MS)
+        }
+
+        setVolume(incoming, 0f)
+        awaitingIncoming = false
+        incoming.playWhenReady = true
+        refreshPlaybackState()
+
         while (!incoming.isPlaying) {
             if (incoming.playerError != null) return // reported by the listener
             if (SystemClock.elapsedRealtime() - waitStart > INCOMING_READY_TIMEOUT_MS) {
@@ -387,37 +424,49 @@ class PlayerRepositoryImpl(
         val outRemaining = if (outDuration > 0L && outgoing.isPlaying) {
             (outDuration - outgoing.currentPosition).coerceAtLeast(0L)
         } else {
-            crossfadeDurationMs
+            0L
         }
-        val effectiveDurationMs = if (outgoing.isPlaying && outRemaining > 0L) {
+        val outFadeMs = if (outgoing.isPlaying && outRemaining > 0L) {
             minOf(crossfadeDurationMs, outRemaining).coerceAtLeast(MIN_CROSSFADE_MS)
         } else {
             0L
         }
+        val inFadeMs = if (outFadeMs > 0L) {
+            minOf(crossfadeDurationMs, maxOf(outFadeMs, MIN_INCOMING_FADE_MS))
+        } else {
+            LATE_FADE_IN_MS
+        }
+        val totalFadeMs = maxOf(outFadeMs, inFadeMs)
 
-        if (effectiveDurationMs > 0L && outStartVolume > 0f) {
-            val fadeStart = SystemClock.elapsedRealtime()
+        if (totalFadeMs > 0L) {
+            var fadeElapsedMs = 0L
+            var lastTickMs = SystemClock.elapsedRealtime()
             while (true) {
-                val elapsed = SystemClock.elapsedRealtime() - fadeStart
-                val fraction = (elapsed.toDouble() / effectiveDurationMs).coerceIn(0.0, 1.0)
-                val angle = fraction * (PI / 2.0)
-                setVolume(outgoing, (outStartVolume * cos(angle)).toFloat().coerceIn(0f, 1f))
-                setVolume(incoming, sin(angle).toFloat().coerceIn(0f, 1f))
-                if (fraction >= 1.0) break
+                val now = SystemClock.elapsedRealtime()
+                val dt = (now - lastTickMs).coerceIn(0L, MAX_FADE_DT_MS)
+                lastTickMs = now
+                // Pause the fade clock if incoming briefly rebuffers so volume never jumps ahead.
+                if (incoming.isPlaying) {
+                    fadeElapsedMs += dt
+                }
+                val outFrac = if (outFadeMs > 0L && outStartVolume > 0f) {
+                    (fadeElapsedMs.toDouble() / outFadeMs).coerceIn(0.0, 1.0)
+                } else {
+                    1.0
+                }
+                val inFrac = (fadeElapsedMs.toDouble() / inFadeMs).coerceIn(0.0, 1.0)
+                val outCos = cos(outFrac * (PI / 2.0))
+                val inSin = sin(inFrac * (PI / 2.0))
+                setVolume(outgoing, (outStartVolume * outCos * outCos).toFloat().coerceIn(0f, 1f))
+                setVolume(incoming, (inSin * inSin).toFloat().coerceIn(0f, 1f))
+                if (fadeElapsedMs >= totalFadeMs) break
                 delay(FADE_TICK_MS)
             }
             // Allow AudioTrack one tick at 0f before stopping outgoing to avoid an audible click.
             delay(FADE_TICK_MS)
         } else {
-            // Outgoing already ended while incoming was buffering: fade incoming in gently instead of popping.
             setVolume(outgoing, 0f)
-            val fadeStart = SystemClock.elapsedRealtime()
-            while (true) {
-                val fraction = ((SystemClock.elapsedRealtime() - fadeStart).toFloat() / LATE_FADE_IN_MS).coerceIn(0f, 1f)
-                setVolume(incoming, fraction)
-                if (fraction >= 1f) break
-                delay(FADE_TICK_MS)
-            }
+            setVolume(incoming, 1f)
         }
 
         outgoingPlayer = null
@@ -437,6 +486,7 @@ class PlayerRepositoryImpl(
         val out = outgoingPlayer ?: return
         crossfadeJob?.cancel()
         crossfadeJob = null
+        awaitingIncoming = false
         try {
             val startVolume = logicalVolume[indexOf(out)]
             if (startVolume > 0f && out.isPlaying) {
@@ -463,6 +513,10 @@ class PlayerRepositoryImpl(
     private fun finishCrossfadeNow(restoreActiveVolume: Boolean) {
         crossfadeJob?.cancel()
         crossfadeJob = null
+        if (awaitingIncoming) {
+            awaitingIncoming = false
+            activePlayer.playWhenReady = true
+        }
         outgoingPlayer?.let { out ->
             out.playWhenReady = false
             out.stop()
@@ -599,9 +653,12 @@ class PlayerRepositoryImpl(
         const val INCOMING_READY_TIMEOUT_MS = 8_000L
         const val DUCK_VOLUME = 0.2f
         const val QUICK_FADE_MS = 150L
-        private const val FADE_TICK_MS = 16L
+        private const val FADE_TICK_MS = 25L
+        private const val MAX_FADE_DT_MS = 100L
+        private const val CROSSFADE_HEADROOM_MS = 5_000L
         private const val MIN_CROSSFADE_MS = 150L
-        private const val LATE_FADE_IN_MS = 300L
+        private const val MIN_INCOMING_FADE_MS = 1_000L
+        private const val LATE_FADE_IN_MS = 600L
         private const val PROGRESS_INTERVAL_MS = 100L
         private const val IDLE_INTERVAL_MS = 500L
         private const val EVENT_BUFFER = 16
